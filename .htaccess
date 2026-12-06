@@ -1,0 +1,11 @@
+# Forwards every request to /public so private folders (app, config, storage, database, .env) are never served.
+Options -Indexes
+RewriteEngine On
+
+# Block direct access to private folders even if the rewrite below is bypassed.
+RewriteRule ^(app|config|database|routes|resources|storage|cron|tests)(/|$) - [F,L]
+RewriteRule ^\.env - [F,L]
+
+# Serve real files in /public directly, otherwise hand the request to /public.
+RewriteCond %{REQUEST_URI} !^/public/
+RewriteRule ^(.*)$ public/$1 [L]

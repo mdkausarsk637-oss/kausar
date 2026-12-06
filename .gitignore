@@ -1,0 +1,17 @@
+# Secrets and local config: never commit these
+.env
+.env.*
+!.env.example
+
+# Generated or runtime data
+/vendor/
+/storage/logs/
+/storage/cache/
+/storage/backups/
+/public/uploads/
+
+# Editor and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
