@@ -1,49 +1,46 @@
 <?php
+
 declare(strict_types=1);
 
 namespace App\Core;
 
 final class Router
 {
-    /** @var array<int, array{method:string, path:string, handler:string, mw:array}> */
-    private array $routes = [];
+    /** @var array<string, list<array{pattern:string,regex:string,handler:callable}>> */
+    private array $routes = ['GET' => [], 'POST' => []];
 
-    public function get(string $path, string $handler, array $mw = []): void
+    /** Paths use {name} placeholders, e.g. /admin/orders/{id}. */
+    public function get(string $path, callable $handler): void
     {
-        $this->add('GET', $path, $handler, $mw);
+        $this->add('GET', $path, $handler);
     }
 
-    public function post(string $path, string $handler, array $mw = []): void
+    public function post(string $path, callable $handler): void
     {
-        $this->add('POST', $path, $handler, $mw);
+        $this->add('POST', $path, $handler);
     }
 
-    private function add(string $method, string $path, string $handler, array $mw): void
+    private function add(string $method, string $path, callable $handler): void
     {
-        $this->routes[] = ['method' => $method, 'path' => $path, 'handler' => $handler, 'mw' => $mw];
+        $regex = preg_replace('#\{([a-zA-Z_]+)\}#', '(?P<$1>[^/]+)', $path);
+        $this->routes[$method][] = [
+            'pattern' => $path,
+            'regex'   => '#^' . $regex . '$#',
+            'handler' => $handler,
+        ];
     }
 
-    public function dispatch(string $method, string $uri): void
+    public function dispatch(string $method, string $path): void
     {
-        $path = parse_url($uri, PHP_URL_PATH) ?: '/';
-        $path = $path === '/' ? '/' : rtrim($path, '/');
-
-        foreach ($this->routes as $route) {
-            if ($route['method'] !== $method || $route['path'] !== $path) {
-                continue;
+        $path = '/' . trim($path, '/');
+        foreach ($this->routes[$method] ?? [] as $route) {
+            if (preg_match($route['regex'], $path, $m)) {
+                $params = array_filter($m, 'is_string', ARRAY_FILTER_USE_KEY);
+                ($route['handler'])(...array_map('rawurldecode', $params));
+                return;
             }
-            if ($method === 'POST' && !in_array('webhook', $route['mw'], true)) {
-                Middleware::handle('csrf');
-            }
-            foreach ($route['mw'] as $name) {
-                Middleware::handle($name);
-            }
-            [$class, $action] = explode('@', $route['handler'], 2);
-            $fqcn = 'App\\Controllers\\' . $class;
-            (new $fqcn())->$action();
-            return;
         }
-
-        View::render('errors/404', [], 404);
+        http_response_code(404);
+        echo 'Not found';
     }
 }

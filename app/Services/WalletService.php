@@ -1,136 +1,85 @@
 <?php
+
 declare(strict_types=1);
 
 namespace App\Services;
 
-use App\Core\Database;
-use DomainException;
 use InvalidArgumentException;
 use PDO;
-use PDOException;
+use RuntimeException;
+use Throwable;
 
 /**
- * Double-entry wallet. Every balance change is a balanced journal:
- * the legs must sum to zero, the reference is unique (idempotency),
- * and the wallet row is locked while balances are checked and updated.
- * wallet_transactions and ledger_entries are insert-only; nothing updates or deletes them.
+ * The only code path that changes a wallet balance.
+ * Every change locks the wallet row, inserts an immutable ledger row and
+ * updates the balance in one transaction. The unique (wallet_id, reference)
+ * key makes each adjustment idempotent.
  */
 final class WalletService
 {
-    public static function ensureWallet(PDO $pdo, int $userId): int
+    public function __construct(private PDO $pdo)
     {
-        $pdo->prepare('INSERT IGNORE INTO wallets (user_id, created_at, updated_at) VALUES (?, NOW(), NOW())')
-            ->execute([$userId]);
-        $stmt = $pdo->prepare('SELECT id FROM wallets WHERE user_id = ?');
-        $stmt->execute([$userId]);
-        return (int) $stmt->fetchColumn();
     }
 
-    /** Creates the wallet if needed and locks its row for the current transaction. */
-    public static function lockWallet(PDO $pdo, int $userId): int
-    {
-        $walletId = self::ensureWallet($pdo, $userId);
-        $stmt = $pdo->prepare('SELECT id FROM wallets WHERE id = ? FOR UPDATE');
-        $stmt->execute([$walletId]);
-        return $walletId;
-    }
-
-    /**
-     * @param array<int, array{0:string,1:int}> $legs [account, signedDeltaMinor]
-     *        Wallet accounts: "user:{userId}:available" or "user:{userId}:pending".
-     *        Platform accounts: "platform:{name}".
-     * @return bool false if this reference was already posted (idempotent no-op)
-     */
-    public static function post(int $userId, string $type, string $reference, array $legs, array $meta = []): bool
-    {
-        if (array_sum(array_column($legs, 1)) !== 0) {
-            throw new InvalidArgumentException('Unbalanced journal entry.');
+    public function adjust(
+        int $userId,
+        string $type,
+        float $amount,
+        string $reason,
+        string $reference,
+        ?int $actorId
+    ): void {
+        if (!in_array($type, ['credit', 'debit'], true)) {
+            throw new InvalidArgumentException('Adjustment type must be credit or debit.');
+        }
+        $amount = round($amount, 2);
+        if ($amount <= 0 || $amount > 1000000) {
+            throw new InvalidArgumentException('Amount must be greater than 0 and no more than 1,000,000.');
+        }
+        $reason = trim($reason);
+        if (mb_strlen($reason) < 3 || mb_strlen($reason) > 255) {
+            throw new InvalidArgumentException('A reason of 3 to 255 characters is required.');
+        }
+        $reference = trim($reference);
+        if ($reference === '' || strlen($reference) > 120) {
+            throw new InvalidArgumentException('A reference is required.');
         }
 
-        $pdo = Database::pdo();
-        $own = !$pdo->inTransaction();
+        $own = !$this->pdo->inTransaction();
         if ($own) {
-            $pdo->beginTransaction();
+            $this->pdo->beginTransaction();
         }
-
         try {
-            $walletId = self::lockWallet($pdo, $userId);
-
-            $balances = $pdo->prepare('SELECT available_minor, pending_minor FROM wallets WHERE id = ?');
-            $balances->execute([$walletId]);
-            $row = $balances->fetch();
-            $new = ['available' => (int) $row['available_minor'], 'pending' => (int) $row['pending_minor']];
-
-            $prefix = 'user:' . $userId . ':';
-            foreach ($legs as [$account, $delta]) {
-                if (str_starts_with($account, $prefix)) {
-                    $column = substr($account, strlen($prefix));
-                    if (!array_key_exists($column, $new)) {
-                        throw new InvalidArgumentException("Unknown wallet account: $account");
-                    }
-                    $new[$column] += (int) $delta;
-                }
-            }
-            if ($new['available'] < 0 || $new['pending'] < 0) {
-                throw new DomainException('Insufficient wallet balance.');
+            $w = $this->pdo->prepare('SELECT id, balance FROM wallets WHERE user_id = ? FOR UPDATE');
+            $w->execute([$userId]);
+            $wallet = $w->fetch();
+            if (!$wallet) {
+                throw new RuntimeException('Wallet not found for this customer.');
             }
 
-            $exists = $pdo->prepare('SELECT 1 FROM wallet_transactions WHERE reference = ?');
-            $exists->execute([$reference]);
-            if ($exists->fetchColumn()) {
-                if ($own) {
-                    $pdo->rollBack();
-                }
-                return false;
+            $current = (float) $wallet['balance'];
+            $next = $type === 'credit' ? $current + $amount : $current - $amount;
+            if ($next < 0) {
+                throw new RuntimeException('Debit exceeds the available wallet balance.');
             }
 
-            $pdo->prepare(
-                'INSERT INTO wallet_transactions (reference, wallet_id, user_id, type, meta, created_at)
-                 VALUES (?, ?, ?, ?, ?, NOW())'
-            )->execute([$reference, $walletId, $userId, $type, json_encode($meta, JSON_THROW_ON_ERROR)]);
+            $this->pdo->prepare(
+                'INSERT INTO wallet_transactions
+                    (wallet_id, type, amount, balance_after, reference, reason, actor_id)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)'
+            )->execute([$wallet['id'], $type, $amount, $next, $reference, $reason, $actorId]);
 
-            $entry = $pdo->prepare(
-                'INSERT INTO ledger_entries (reference, account, debit_minor, credit_minor, created_at)
-                 VALUES (?, ?, ?, ?, NOW())'
-            );
-            foreach ($legs as [$account, $delta]) {
-                $delta = (int) $delta;
-                if ($delta === 0) {
-                    continue;
-                }
-                $entry->execute([$reference, $account, $delta < 0 ? -$delta : 0, $delta > 0 ? $delta : 0]);
-            }
-
-            $pdo->prepare('UPDATE wallets SET available_minor = ?, pending_minor = ?, updated_at = NOW() WHERE id = ?')
-                ->execute([$new['available'], $new['pending'], $walletId]);
+            $this->pdo->prepare('UPDATE wallets SET balance = ? WHERE id = ?')
+                ->execute([number_format($next, 2, '.', ''), $wallet['id']]);
 
             if ($own) {
-                $pdo->commit();
+                $this->pdo->commit();
             }
-            return true;
-        } catch (PDOException $e) {
-            if ($own && $pdo->inTransaction()) {
-                $pdo->rollBack();
-            }
-            if ($e->getCode() === '23000') {
-                // Duplicate reference lost a race with another request: treat as already posted.
-                return false;
-            }
-            throw $e;
-        } catch (\Throwable $e) {
-            if ($own && $pdo->inTransaction()) {
-                $pdo->rollBack();
+        } catch (Throwable $e) {
+            if ($own && $this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
             }
             throw $e;
         }
-    }
-
-    public static function balances(int $userId): array
-    {
-        $pdo = Database::pdo();
-        self::ensureWallet($pdo, $userId);
-        $stmt = $pdo->prepare('SELECT available_minor, pending_minor FROM wallets WHERE user_id = ?');
-        $stmt->execute([$userId]);
-        return $stmt->fetch();
     }
 }

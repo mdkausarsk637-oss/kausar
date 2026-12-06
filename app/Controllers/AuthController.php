@@ -1,176 +1,116 @@
 <?php
+
 declare(strict_types=1);
 
 namespace App\Controllers;
 
-use App\Core\Auth;
-use App\Core\Controller;
-use App\Core\Database;
-use App\Core\Mailer;
-use App\Services\WalletService;
-use PDOException;
+use App\Core\Session;
+use App\Core\View;
+use App\Services\AuthService;
+use PDO;
+use RuntimeException;
 
-final class AuthController extends Controller
+final class AuthController
 {
-    public function showLogin(): void
+    public function __construct(private PDO $pdo, private AuthService $auth)
     {
-        $this->render('auth/login');
-    }
-
-    public function login(): void
-    {
-        $email = strtolower($this->input('email', 190));
-        $password = (string) ($_POST['password'] ?? '');
-        $pdo = Database::pdo();
-
-        $recent = $pdo->prepare(
-            'SELECT COUNT(*) FROM login_logs WHERE email = ? AND success = 0 AND created_at > NOW() - INTERVAL ? MINUTE'
-        );
-        $recent->execute([$email, (int) config('app.login.window_minutes')]);
-        if ((int) $recent->fetchColumn() >= (int) config('app.login.max_attempts')) {
-            flash('error', 'Too many failed attempts. Try again in a few minutes.');
-            redirect('/login');
-        }
-
-        $stmt = $pdo->prepare('SELECT * FROM users WHERE email = ? AND deleted_at IS NULL');
-        $stmt->execute([$email]);
-        $user = $stmt->fetch();
-        $ok = $user && password_verify($password, $user['password_hash']);
-
-        $pdo->prepare('INSERT INTO login_logs (user_id, email, ip, success, created_at) VALUES (?, ?, ?, ?, NOW())')
-            ->execute([$user['id'] ?? null, $email, $_SERVER['REMOTE_ADDR'] ?? null, $ok ? 1 : 0]);
-
-        if (!$ok) {
-            flash('error', 'Invalid email or password.');
-            redirect('/login');
-        }
-        if ($user['status'] !== 'active') {
-            flash('error', 'This account is suspended. Contact support.');
-            redirect('/login');
-        }
-
-        Auth::login((int) $user['id']);
-        redirect('/dashboard');
     }
 
     public function showRegister(): void
     {
-        $this->render('auth/register');
+        View::render('auth/register', ['csrf' => Session::csrfToken(), 'errors' => [], 'old' => []]);
     }
 
     public function register(): void
     {
-        $name = $this->input('name', 120);
-        $email = strtolower($this->input('email', 190));
+        if (!Session::verifyCsrf($_POST['_csrf'] ?? null)) {
+            http_response_code(419);
+            exit('Invalid or expired form. Please reload and try again.');
+        }
+
+        $old = [
+            'full_name' => trim((string) ($_POST['full_name'] ?? '')),
+            'email'     => trim((string) ($_POST['email'] ?? '')),
+            'phone'     => trim((string) ($_POST['phone'] ?? '')),
+            'country'   => trim((string) ($_POST['country'] ?? '')),
+        ];
         $password = (string) ($_POST['password'] ?? '');
+        $confirm  = (string) ($_POST['password_confirmation'] ?? '');
 
-        if ($name === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
-            flash('error', 'Enter your name and a valid email address.');
-            redirect('/register');
+        $errors = [];
+        if ($old['full_name'] === '' || mb_strlen($old['full_name']) > 120) {
+            $errors[] = 'Enter your full name.';
         }
-        if (mb_strlen($password) < 10) {
-            flash('error', 'Password must be at least 10 characters.');
-            redirect('/register');
+        if (filter_var($old['email'], FILTER_VALIDATE_EMAIL) === false || mb_strlen($old['email']) > 190) {
+            $errors[] = 'Enter a valid email address.';
         }
-        if (!isset($_POST['terms'])) {
-            flash('error', 'You must accept the terms and conditions.');
-            redirect('/register');
+        if ($old['country'] === '' || mb_strlen($old['country']) > 80) {
+            $errors[] = 'Enter your country.';
+        }
+        if (strlen($password) < 10) {
+            $errors[] = 'Password must be at least 10 characters.';
+        }
+        if (!hash_equals($password, $confirm)) {
+            $errors[] = 'Passwords do not match.';
         }
 
-        $token = bin2hex(random_bytes(32));
-        $pdo = Database::pdo();
-        try {
-            $pdo->prepare(
-                "INSERT INTO users (name, email, password_hash, role, status, email_verify_hash, created_at, updated_at)
-                 VALUES (?, ?, ?, 'user', 'active', ?, NOW(), NOW())"
-            )->execute([
-                $name,
-                $email,
-                password_hash($password, PASSWORD_DEFAULT),
-                hash('sha256', $token),
-            ]);
-        } catch (PDOException $e) {
-            if ($e->getCode() === '23000') {
-                flash('error', 'An account with this email already exists.');
-                redirect('/register');
+        if ($errors === []) {
+            try {
+                $this->auth->register($old + ['password' => $password]);
+                Session::flash('success', 'Account created. Please sign in.');
+                View::redirect('/login');
+            } catch (RuntimeException $e) {
+                $errors[] = $e->getMessage();
             }
-            throw $e;
         }
 
-        $userId = (int) $pdo->lastInsertId();
-        WalletService::ensureWallet($pdo, $userId);
-        Mailer::send($email, 'Verify your SOCIAL REWARD PRO email', "Confirm your email:\n" . url('/verify-email?token=' . $token));
-
-        Auth::login($userId);
-        flash('success', 'Account created. Check your email to verify your address.');
-        redirect('/dashboard');
+        View::render('auth/register', ['csrf' => Session::csrfToken(), 'errors' => $errors, 'old' => $old]);
     }
 
-    public function verifyEmail(): void
+    public function showLogin(): void
     {
-        $token = $this->input('token', 128);
-        $stmt = Database::pdo()->prepare(
-            'UPDATE users SET email_verified_at = NOW(), email_verify_hash = NULL
-             WHERE email_verify_hash = ? AND email_verified_at IS NULL'
-        );
-        $stmt->execute([hash('sha256', $token)]);
-        flash($stmt->rowCount() ? 'success' : 'error', $stmt->rowCount() ? 'Email verified.' : 'This verification link is invalid or already used.');
-        redirect(Auth::check() ? '/dashboard' : '/login');
+        View::render('auth/login', [
+            'csrf'    => Session::csrfToken(),
+            'error'   => null,
+            'success' => Session::flash('success'),
+        ]);
+    }
+
+    public function login(): void
+    {
+        if (!Session::verifyCsrf($_POST['_csrf'] ?? null)) {
+            http_response_code(419);
+            exit('Invalid or expired form. Please reload and try again.');
+        }
+
+        $error = null;
+        try {
+            $userId = $this->auth->attempt(
+                (string) ($_POST['email'] ?? ''),
+                (string) ($_POST['password'] ?? ''),
+                (string) ($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0')
+            );
+            if ($userId === null) {
+                // Same message for unknown email and wrong password, to avoid account enumeration.
+                $error = 'Invalid email or password.';
+            } else {
+                Session::login($userId);
+                View::redirect('/dashboard');
+            }
+        } catch (RuntimeException $e) {
+            $error = $e->getMessage();
+        }
+
+        View::render('auth/login', ['csrf' => Session::csrfToken(), 'error' => $error, 'success' => null]);
     }
 
     public function logout(): void
     {
-        Auth::logout();
-        flash('success', 'You have been signed out.');
-        redirect('/login');
-    }
-
-    public function showForgot(): void
-    {
-        $this->render('auth/forgot');
-    }
-
-    public function sendReset(): void
-    {
-        $email = strtolower($this->input('email', 190));
-        $pdo = Database::pdo();
-        $stmt = $pdo->prepare('SELECT id FROM users WHERE email = ? AND deleted_at IS NULL');
-        $stmt->execute([$email]);
-        if ($id = $stmt->fetchColumn()) {
-            $token = bin2hex(random_bytes(32));
-            $pdo->prepare('UPDATE users SET password_reset_hash = ?, password_reset_expires_at = NOW() + INTERVAL 1 HOUR WHERE id = ?')
-                ->execute([hash('sha256', $token), $id]);
-            Mailer::send($email, 'Reset your password', "Reset link (valid 1 hour):\n" . url('/reset-password?token=' . $token));
+        if (!Session::verifyCsrf($_POST['_csrf'] ?? null)) {
+            http_response_code(419);
+            exit('Invalid or expired form.');
         }
-        // Same message whether or not the account exists, to prevent enumeration.
-        flash('success', 'If that email is registered, a reset link has been sent.');
-        redirect('/forgot-password');
-    }
-
-    public function showReset(): void
-    {
-        $this->render('auth/reset', ['token' => $this->input('token', 128)]);
-    }
-
-    public function resetPassword(): void
-    {
-        $token = $this->input('token', 128);
-        $password = (string) ($_POST['password'] ?? '');
-        if (mb_strlen($password) < 10) {
-            flash('error', 'Password must be at least 10 characters.');
-            redirect('/reset-password?token=' . urlencode($token));
-        }
-        $pdo = Database::pdo();
-        $stmt = $pdo->prepare(
-            'UPDATE users SET password_hash = ?, password_reset_hash = NULL, password_reset_expires_at = NULL, updated_at = NOW()
-             WHERE password_reset_hash = ? AND password_reset_expires_at > NOW()'
-        );
-        $stmt->execute([password_hash($password, PASSWORD_DEFAULT), hash('sha256', $token)]);
-        if ($stmt->rowCount() === 0) {
-            flash('error', 'This reset link is invalid or has expired.');
-            redirect('/forgot-password');
-        }
-        flash('success', 'Password updated. Please sign in.');
-        redirect('/login');
+        Session::destroy();
+        View::redirect('/login');
     }
 }

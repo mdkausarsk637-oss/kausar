@@ -1,63 +1,102 @@
 <?php
+
 declare(strict_types=1);
 
 namespace App\Services;
 
-use App\Core\Database;
-use App\Helpers\Money;
-use DomainException;
+use InvalidArgumentException;
+use PDO;
+use RuntimeException;
+use Throwable;
 
+/** Order status state machine. Each change is locked, validated, recorded and audited. */
 final class OrderService
 {
-    /** Creates the order, decrements stock atomically, and returns the WhatsApp redirect URL. */
-    public static function create(?int $userId, int $productId, int $qty, string $name, string $phone, string $notes): array
+    public const STATUSES = ['pending', 'paid', 'processing', 'completed', 'rejected', 'cancelled', 'refunded'];
+
+    private const TRANSITIONS = [
+        'pending'    => ['paid', 'processing', 'rejected', 'cancelled'],
+        'paid'       => ['processing', 'cancelled', 'refunded'],
+        'processing' => ['completed', 'rejected', 'refunded'],
+        'completed'  => ['refunded'],
+        'rejected'   => [],
+        'cancelled'  => [],
+        'refunded'   => [],
+    ];
+
+    public function __construct(
+        private PDO $pdo,
+        private WalletService $wallet,
+        private AuditLog $audit
+    ) {
+    }
+
+    /** @return list<string> */
+    public static function nextStatuses(string $status): array
     {
-        $pdo = Database::pdo();
-        $pdo->beginTransaction();
+        return self::TRANSITIONS[$status] ?? [];
+    }
+
+    public function changeStatus(int $orderId, string $to, string $note, int $actorId): void
+    {
+        if (!in_array($to, self::STATUSES, true)) {
+            throw new InvalidArgumentException('Unknown order status.');
+        }
+
+        $own = !$this->pdo->inTransaction();
+        if ($own) {
+            $this->pdo->beginTransaction();
+        }
         try {
-            $stmt = $pdo->prepare(
-                'SELECT id, name, price_minor, stock, category_id FROM products
-                 WHERE id = ? AND is_active = 1 AND deleted_at IS NULL FOR UPDATE'
+            $stmt = $this->pdo->prepare(
+                'SELECT id, order_number, user_id, total, payment_status, status
+                   FROM orders WHERE id = ? FOR UPDATE'
             );
-            $stmt->execute([$productId]);
-            $product = $stmt->fetch();
-            if (!$product) {
-                throw new DomainException('This product is not available.');
+            $stmt->execute([$orderId]);
+            $order = $stmt->fetch();
+            if (!$order) {
+                throw new RuntimeException('Order not found.');
             }
-            if ((int) $product['stock'] < $qty) {
-                throw new DomainException('Not enough stock for that quantity.');
+            if (!in_array($to, self::nextStatuses($order['status']), true)) {
+                throw new RuntimeException("Cannot move this order from {$order['status']} to {$to}.");
             }
 
-            $pdo->prepare('UPDATE products SET stock = stock - ? WHERE id = ?')->execute([$qty, $productId]);
+            $paymentStatus = $order['payment_status'];
+            if ($to === 'paid') {
+                $paymentStatus = 'paid';
+            }
+            if ($to === 'refunded') {
+                if ($order['payment_status'] !== 'paid') {
+                    throw new RuntimeException('Only paid orders can be refunded.');
+                }
+                $this->wallet->adjust(
+                    (int) $order['user_id'],
+                    'credit',
+                    (float) $order['total'],
+                    'Refund for order #' . $order['order_number'],
+                    'REFUND-' . $order['id'],
+                    $actorId
+                );
+                $paymentStatus = 'refunded';
+            }
 
-            $total = (int) $product['price_minor'] * $qty;
-            $reference = 'SRP-' . strtoupper(bin2hex(random_bytes(4)));
-            $number = WhatsAppRouter::numberFor(
-                $productId,
-                $product['category_id'] !== null ? (int) $product['category_id'] : null,
-                null
-            );
+            $this->pdo->prepare('UPDATE orders SET status = ?, payment_status = ? WHERE id = ?')
+                ->execute([$to, $paymentStatus, $orderId]);
 
-            $pdo->prepare(
-                'INSERT INTO orders (reference, user_id, product_id, quantity, customer_name, customer_phone,
-                                     customer_notes, total_minor, status, whatsapp_number, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())'
-            )->execute([$reference, $userId, $productId, $qty, $name, $phone, $notes !== '' ? $notes : null, $total, 'new', $number]);
+            $this->pdo->prepare(
+                'INSERT INTO order_status_history (order_id, status, note, actor_id) VALUES (?, ?, ?, ?)'
+            )->execute([$orderId, $to, $note !== '' ? mb_substr($note, 0, 255) : null, $actorId]);
 
-            $pdo->commit();
-        } catch (\Throwable $e) {
-            if ($pdo->inTransaction()) {
-                $pdo->rollBack();
+            $this->audit->log($actorId, 'order.status_changed', 'order', $orderId, "{$order['status']} -> {$to}");
+
+            if ($own) {
+                $this->pdo->commit();
+            }
+        } catch (Throwable $e) {
+            if ($own && $this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
             }
             throw $e;
         }
-
-        $message = WhatsAppRouter::buildMessage(
-            $reference, $product['name'], $qty, Money::format($total), $name, $phone, $notes
-        );
-        return [
-            'reference' => $reference,
-            'url' => 'https://wa.me/' . $number . '?text=' . rawurlencode($message),
-        ];
     }
 }

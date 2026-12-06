@@ -1,29 +1,42 @@
 <?php
+
 declare(strict_types=1);
 
 namespace App\Core;
 
 final class View
 {
-    public static function render(string $view, array $data = [], int $status = 200, ?string $layout = null): void
+    /** Permission checker for the admin layout, set by AdminController. */
+    public static ?\Closure $can = null;
+
+    public static function e(mixed $value): string
     {
-        http_response_code($status);
-        if ($layout === null) {
-            // Admin pages always use the admin layout. Error pages use it only for staff.
-            $isAdminPage = str_starts_with($view, 'admin/');
-            $isStaffError = str_starts_with($view, 'errors/')
-                && Auth::hasRole(['admin', 'super_admin', 'moderator', 'support']);
-            $layout = ($isAdminPage || $isStaffError) ? 'admin' : 'app';
-        }
-        $file = BASE_PATH . '/resources/views/' . $view . '.php';
-        if (!is_file($file)) {
-            throw new \RuntimeException("View not found: $view");
-        }
+        return htmlspecialchars((string) $value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    }
+
+    /** @param array<string, mixed> $data */
+    public static function render(string $template, array $data = []): void
+    {
+        $file = __DIR__ . '/../Views/' . $template . '.php';
+        $e = [self::class, 'e'];
+        $isAdmin = str_starts_with($template, 'admin/');
+        $can = self::$can ?? static fn(string $p): bool => false;
+
         extract($data, EXTR_SKIP);
-        ob_start();
+        if ($isAdmin) {
+            require __DIR__ . '/../Views/admin/partials/header.php';
+            require $file;
+            require __DIR__ . '/../Views/admin/partials/footer.php';
+            return;
+        }
+        require __DIR__ . '/../Views/partials/header.php';
         require $file;
-        $content = ob_get_clean();
-        $title = $title ?? config('app.name');
-        require BASE_PATH . '/resources/views/layouts/' . $layout . '.php';
+        require __DIR__ . '/../Views/partials/footer.php';
+    }
+
+    public static function redirect(string $url): never
+    {
+        header('Location: ' . $url);
+        exit;
     }
 }
